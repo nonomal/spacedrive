@@ -182,10 +182,38 @@ impl From<FileType> for super::state::EntryKind {
 pub struct PackedMetadata {
 	/// Bits 62-63: state, 60-61: type, 59: hidden, 0-58: size
 	state_type_size: u64,
-	/// Modified time (seconds since epoch, 0 = None)
+	/// Modified time, as [`pack_secs`] holds it (0 = None)
 	mtime: u32,
-	/// Created time (seconds since epoch, 0 = None)
+	/// Created time, as [`pack_secs`] holds it (0 = None)
 	ctime: u32,
+}
+
+/// The packed value of a time before the epoch, which the unsigned field
+/// cannot hold. It ranks oldest among dated entries, but it is a marker and
+/// not a time, so [`unpack_secs`] reads it as no time rather than showing
+/// 1970-01-01T00:00:01.
+pub const PRE_EPOCH_SECS: u32 = 1;
+
+/// A time as the packed fields hold it: whole seconds since the epoch, 0
+/// for no time. A time before the epoch is [`PRE_EPOCH_SECS`], so it still
+/// ranks oldest rather than reading as no time; one past what 32 bits hold
+/// is the last second they do. The epoch's own second is the field's "no
+/// time".
+pub fn pack_secs(time: Option<SystemTime>) -> u32 {
+	match time.map(|time| time.duration_since(UNIX_EPOCH)) {
+		None => 0,
+		Some(Err(_)) => PRE_EPOCH_SECS,
+		Some(Ok(since)) => u32::try_from(since.as_secs()).unwrap_or(u32::MAX),
+	}
+}
+
+/// A packed time as a time to show: `None` for no time and for the
+/// pre-epoch marker, which has no real time to show.
+pub fn unpack_secs(secs: u32) -> Option<SystemTime> {
+	match secs {
+		0 | PRE_EPOCH_SECS => None,
+		secs => Some(UNIX_EPOCH + std::time::Duration::from_secs(u64::from(secs))),
+	}
 }
 
 impl PackedMetadata {
@@ -239,33 +267,29 @@ impl PackedMetadata {
 
 	/// Set timestamps
 	pub fn with_times(mut self, mtime: Option<SystemTime>, ctime: Option<SystemTime>) -> Self {
-		self.mtime = mtime
-			.and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-			.map(|d| d.as_secs() as u32)
-			.unwrap_or(0);
-		self.ctime = ctime
-			.and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-			.map(|d| d.as_secs() as u32)
-			.unwrap_or(0);
+		self.mtime = pack_secs(mtime);
+		self.ctime = pack_secs(ctime);
 		self
 	}
 
-	/// Get modified time as SystemTime
-	pub fn mtime_as_system_time(&self) -> Option<SystemTime> {
-		if self.mtime == 0 {
-			None
-		} else {
-			Some(UNIX_EPOCH + std::time::Duration::from_secs(self.mtime as u64))
-		}
+	/// Modified time in whole seconds since the epoch, for ranking; `None`
+	/// when the entry has none. A time before the epoch is
+	/// [`PRE_EPOCH_SECS`], so it ranks oldest. Not for display: use
+	/// [`Self::mtime_as_system_time`].
+	pub fn modified_secs(&self) -> Option<u32> {
+		(self.mtime != 0).then_some(self.mtime)
 	}
 
-	/// Get created time as SystemTime
+	/// Modified time to show; `None` for no time and for a time before the
+	/// epoch.
+	pub fn mtime_as_system_time(&self) -> Option<SystemTime> {
+		unpack_secs(self.mtime)
+	}
+
+	/// Created time to show; `None` for no time and for a time before the
+	/// epoch.
 	pub fn ctime_as_system_time(&self) -> Option<SystemTime> {
-		if self.ctime == 0 {
-			None
-		} else {
-			Some(UNIX_EPOCH + std::time::Duration::from_secs(self.ctime as u64))
-		}
+		unpack_secs(self.ctime)
 	}
 
 	/// Get raw mtime value
@@ -741,6 +765,41 @@ mod tests {
 		assert_eq!(meta.ctime_secs(), 1600000000);
 		assert!(meta.mtime_as_system_time().is_some());
 		assert!(meta.ctime_as_system_time().is_some());
+	}
+
+	/// A time before the epoch packs as the oldest real time, not as no
+	/// time, yet shows as no time; no time stays no time.
+	#[test]
+	fn a_time_before_the_epoch_packs_as_the_oldest() {
+		use std::time::Duration;
+
+		let before = UNIX_EPOCH - Duration::from_secs(86_400 * 365);
+		let meta = PackedMetadata::new(NodeState::Accessible, FileType::File, 1)
+			.with_times(Some(before), Some(before));
+		assert_eq!(meta.modified_secs(), Some(PRE_EPOCH_SECS));
+		assert_eq!(meta.ctime_secs(), PRE_EPOCH_SECS);
+		// It ranks below the oldest dated second, but no made-up 1970 time
+		// is shown for it.
+		assert!(meta.modified_secs() < Some(2));
+		assert!(meta.mtime_as_system_time().is_none());
+		assert!(meta.ctime_as_system_time().is_none());
+		assert_eq!(unpack_secs(PRE_EPOCH_SECS), None);
+		assert_eq!(unpack_secs(0), None);
+		assert_eq!(
+			unpack_secs(2),
+			Some(UNIX_EPOCH + Duration::from_secs(2)),
+			"the first second after the marker is a real time"
+		);
+
+		let none =
+			PackedMetadata::new(NodeState::Accessible, FileType::File, 1).with_times(None, None);
+		assert_eq!(none.modified_secs(), None);
+		assert!(none.mtime_as_system_time().is_none());
+
+		// Past 2106, which every platform's `SystemTime` holds; Windows'
+		// ends in 30828, so a larger probe overflows building it.
+		let past = UNIX_EPOCH + Duration::from_secs(u64::from(u32::MAX) + 1);
+		assert_eq!(pack_secs(Some(past)), u32::MAX);
 	}
 
 	#[test]
